@@ -44,6 +44,17 @@ def main() -> None:
         print(f"[startup] Migration step failed: {exc}", file=sys.stderr)
         print("[startup] Starting server anyway — schema may already be current.", file=sys.stderr)
 
+    # Re-applied on every boot so tables from later migrations are covered too.
+    try:
+        from app.db.lockdown import lock_down_public_schema
+        from app.db.session import engine
+
+        with engine.begin() as conn:
+            lock_down_public_schema(conn)
+        print("[startup] Public schema locked down (RLS on, anon/authenticated revoked).")
+    except Exception as exc:
+        print(f"[startup] Lockdown step failed: {exc}", file=sys.stderr)
+
 
 if __name__ == "__main__":
     main()
