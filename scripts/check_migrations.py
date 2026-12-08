@@ -23,6 +23,8 @@ BASELINE = "006"
 # Tables and columns added after the baseline revision.
 NEW_TABLES = {"demo_rooms", "collab_documents", "lessons", "homework_submissions"}
 NEW_COLUMNS = {("groups", "schedule")}
+# Supabase's PostgREST/GraphQL roles; migration 012 must lock them out.
+API_ROLES = ("anon", "authenticated")
 
 
 def main() -> int:
@@ -38,6 +40,14 @@ def main() -> int:
     engine = create_engine(url)
     with engine.begin() as conn:
         conn.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public;"))
+        # Mimic Supabase: API roles that can read every table by default.
+        for role in API_ROLES:
+            conn.execute(text(
+                f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') "
+                f"THEN CREATE ROLE {role} NOLOGIN; END IF; END $$;"
+            ))
+            conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {role}"))
+            conn.execute(text(f"ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO {role}"))
     baseline_tables = [t for name, t in Base.metadata.tables.items() if name not in NEW_TABLES]
     Base.metadata.create_all(engine, tables=baseline_tables)
     with engine.begin() as conn:
@@ -59,7 +69,22 @@ def main() -> int:
     if "schedule" not in cols:
         print("groups.schedule missing after upgrade", file=sys.stderr)
         return 1
-    print("Migrations OK: 006 -> head -> 006 -> head on Postgres.")
+    with engine.connect() as conn:
+        open_tables = conn.execute(text(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind = 'r' AND NOT c.relrowsecurity"
+        )).scalars().all()
+        granted = conn.execute(text(
+            "SELECT DISTINCT grantee || ' on ' || table_name FROM information_schema.role_table_grants "
+            "WHERE table_schema = 'public' AND grantee IN ('anon', 'authenticated')"
+        )).scalars().all()
+    if open_tables:
+        print(f"RLS not enabled on: {sorted(open_tables)}", file=sys.stderr)
+        return 1
+    if granted:
+        print(f"API roles still have privileges: {sorted(granted)}", file=sys.stderr)
+        return 1
+    print("Migrations OK: 006 -> head -> 006 -> head on Postgres; public schema locked down.")
     return 0
 
 
